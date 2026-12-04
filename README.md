@@ -5,10 +5,10 @@
 ## Как подключить в игре
 
 1. Открой стартовую страницу Skystreet, раздел **Репозитории**.
-2. Введи `slopworks-org/st-packs` и нажми **Добавить**.
+2. Введи `slopworks-org/ssp` и нажми **Добавить**.
 
 Или открой по прямой ссылке:
-`https://webring.github.io/skystreet/?repo=slopworks-org/st-packs`
+`https://webring.github.io/skystreet/?repo=slopworks-org/ssp`
 
 ## Состав
 
