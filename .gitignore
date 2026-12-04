@@ -1,0 +1,4 @@
+.DS_Store
+dist-repo/
+*.flymod
+*.flymap
