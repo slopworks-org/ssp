@@ -11,12 +11,14 @@ export function activate( api ) {
 	let state = null;
 	const scorches = [];
 	let fallout = null; // постоянная серая дымка и падающий вокруг игрока пепел
+	let ruinTextures = null; // кэшируемые процедурные текстуры руин (стены и завалы)
 
 	const _v1 = new THREE.Vector3();
 	const _v2 = new THREE.Vector3();
 	const _q = new THREE.Quaternion();
 	const _m = new THREE.Matrix4();
 	const _s = new THREE.Vector3();
+	const _c = new THREE.Color();
 	const _down = new THREE.Vector3( 0, - 1, 0 );
 	const _fwdZ = new THREE.Vector3( 0, 0, 1 );
 	const _euler = new THREE.Euler();
@@ -32,6 +34,48 @@ export function activate( api ) {
 	const _hemiHaze = new THREE.Color( 0x9aa0aa );
 	const _ashHot = new THREE.Color( 0xffa855 );
 	const _ashCool = new THREE.Color( 0xb5b1ab );
+
+	function disposeRuinTextures() {
+
+		if ( ! ruinTextures ) return;
+		ruinTextures.wall?.dispose();
+		ruinTextures.rubble?.dispose();
+		ruinTextures = null;
+
+	}
+
+	function syncCratersOnMaterial( mat, craters ) {
+
+		if ( ! mat?.uniforms?.uCraters || ! mat.uniforms.uCraterCount ) return;
+		const list = Array.isArray( craters ) ? craters : [];
+		const arr = mat.uniforms.uCraters.value;
+		const count = Math.min( list.length, arr.length );
+		mat.uniforms.uCraterCount.value = count;
+		for ( let i = 0; i < arr.length; i ++ ) {
+
+			if ( i < count ) {
+
+				const c = list[ i ];
+				arr[ i ].set( c.x, c.z, c.radius, 0 );
+
+			} else {
+
+				arr[ i ].set( 0, 0, - 1, 0 );
+
+			}
+
+		}
+
+	}
+
+	function syncAllScorchCraters( world, extraMat ) {
+
+		const craters = world?.raw?.collision?.ground?.craters;
+		if ( ! craters ) return;
+		if ( extraMat ) syncCratersOnMaterial( extraMat, craters );
+		for ( const sc of scorches ) syncCratersOnMaterial( sc.blanketMat, craters );
+
+	}
 
 	function disposeScorch( entry ) {
 
@@ -261,6 +305,7 @@ export function activate( api ) {
 
 			s.craterAshMat?.dispose();
 			s.blanketMat?.dispose();
+			s.lipMat?.dispose();
 
 		}
 
@@ -272,7 +317,15 @@ export function activate( api ) {
 
 	}
 
-	// Полярная сетка, повторяющая рельеф мира (для пепельного покрова и вала выброса)
+	// Детерминированный 2D-хеш 0..1 для руин и рельефа
+	function hash2( x, z ) {
+
+		const s = Math.sin( x * 127.1 + z * 311.7 ) * 43758.5453123;
+		return s - Math.floor( s );
+
+	}
+
+	// Полярная сетка (для узкого вала выброса вокруг края воронки)
 	function buildPolarSurface( cx, cz, rings, seg, yFn, flipWinding ) {
 
 		const cols = seg + 1;
@@ -323,6 +376,324 @@ export function activate( api ) {
 		geo.computeVertexNormals();
 		geo.computeBoundingSphere();
 		return geo;
+
+	}
+
+	// Пепельный покров строго по сетке HeightField с той же диагональю треугольников —
+	// 0 проплешин на холмах и 0 зависаний в низинах
+	function buildTerrainAshSurface( world, cx, cz, craterR, ashR ) {
+
+		const dy = 0.17; // выше рельефа, газонов (0.04..0.075) и дорог (до 0.135)
+		const hf = world.raw?.collision?.ground;
+		const useHfGrid = Boolean(
+			hf && ! hf.isFlat && hf.data && hf.res > 2 && hf.step > 0 && hf.step <= 45,
+		);
+
+		let cols, rows, pos, indices;
+
+		if ( useHfGrid ) {
+
+			const { minX, minZ, step, res, data } = hf;
+			const pad = step * 1.5;
+			const i0 = Math.max( 0, Math.floor( ( cx - ashR - pad - minX ) / step ) );
+			const i1 = Math.min( res - 1, Math.ceil( ( cx + ashR + pad - minX ) / step ) );
+			const j0 = Math.max( 0, Math.floor( ( cz - ashR - pad - minZ ) / step ) );
+			const j1 = Math.min( res - 1, Math.ceil( ( cz + ashR + pad - minZ ) / step ) );
+
+			cols = i1 - i0 + 1;
+			rows = j1 - j0 + 1;
+			pos = new Float32Array( cols * rows * 3 );
+
+			for ( let r = 0; r < rows; r ++ ) {
+
+				const iz = j0 + r;
+				const wz = minZ + iz * step;
+				const lz = wz - cz;
+				const rowOff = iz * res;
+				for ( let c = 0; c < cols; c ++ ) {
+
+					const ix = i0 + c;
+					const wx = minX + ix * step;
+					const idx = ( r * cols + c ) * 3;
+					pos[ idx ] = wx - cx;
+					pos[ idx + 1 ] = data[ rowOff + ix ] + dy;
+					pos[ idx + 2 ] = lz;
+
+				}
+
+			}
+
+			indices = [];
+			const outerSq = ( ashR + step * 1.6 ) * ( ashR + step * 1.6 );
+			const innerSq = Math.max( 0, craterR - step * 1.6 ) * Math.max( 0, craterR - step * 1.6 );
+
+			for ( let r = 0; r < rows - 1; r ++ ) {
+
+				for ( let c = 0; c < cols - 1; c ++ ) {
+
+					const a = r * cols + c;
+					const b = a + cols;
+					const d1 = a + 1;
+					const d2 = b + 1;
+
+					const ax = pos[ a * 3 ], az = pos[ a * 3 + 2 ];
+					const bx = pos[ b * 3 ], bz = pos[ b * 3 + 2 ];
+					const cx1 = pos[ d1 * 3 ], cz1 = pos[ d1 * 3 + 2 ];
+					const dx2 = pos[ d2 * 3 ], dz2 = pos[ d2 * 3 + 2 ];
+
+					const r0 = ax * ax + az * az;
+					const r1 = bx * bx + bz * bz;
+					const r2 = cx1 * cx1 + cz1 * cz1;
+					const r3 = dx2 * dx2 + dz2 * dz2;
+
+					if ( Math.min( r0, r1, r2, r3 ) > outerSq ) continue;
+					if ( Math.max( r0, r1, r2, r3 ) < innerSq ) continue;
+
+					// Точно как в terrainGeometry Skystreet: диагональ (i, j+1) -> (i+1, j)
+					indices.push( a, b, d1, d1, b, d2 );
+
+				}
+
+			}
+
+		} else {
+
+			// Запасной путь для плоских карт (HeightField.flat)
+			const step = Math.max( 14, Math.min( 24, ashR / 28 ) );
+			const half = Math.ceil( ( ashR + step ) / step );
+			cols = half * 2 + 1;
+			rows = half * 2 + 1;
+			pos = new Float32Array( cols * rows * 3 );
+
+			for ( let r = 0; r < rows; r ++ ) {
+
+				const lz = ( r - half ) * step;
+				for ( let c = 0; c < cols; c ++ ) {
+
+					const lx = ( c - half ) * step;
+					const idx = ( r * cols + c ) * 3;
+					pos[ idx ] = lx;
+					pos[ idx + 1 ] = world.baseHeightAt( cx + lx, cz + lz ) + dy;
+					pos[ idx + 2 ] = lz;
+
+				}
+
+			}
+
+			indices = [];
+			const outerSq = ( ashR + step * 1.6 ) * ( ashR + step * 1.6 );
+			const innerSq = Math.max( 0, craterR - step * 1.6 ) * Math.max( 0, craterR - step * 1.6 );
+			for ( let r = 0; r < rows - 1; r ++ ) {
+
+				for ( let c = 0; c < cols - 1; c ++ ) {
+
+					const a = r * cols + c;
+					const b = a + cols;
+					const d1 = a + 1;
+					const d2 = b + 1;
+					const mx = pos[ a * 3 ] + step * 0.5;
+					const mz = pos[ a * 3 + 2 ] + step * 0.5;
+					const md = mx * mx + mz * mz;
+					if ( md > outerSq || md < innerSq ) continue;
+					indices.push( a, b, d1, d1, b, d2 );
+
+				}
+
+			}
+
+		}
+
+		const geo = new THREE.BufferGeometry();
+		geo.setAttribute( 'position', new THREE.BufferAttribute( pos, 3 ) );
+		geo.setIndex( indices );
+		geo.computeVertexNormals();
+		geo.computeBoundingSphere();
+		return geo;
+
+	}
+
+	// Процедурные текстуры для руин: закопчённый бетон с выбитыми окнами + битый щебень/гарь
+	function getRuinTextures() {
+
+		if ( ruinTextures ) return ruinTextures;
+		if ( typeof document === 'undefined' ) {
+
+			ruinTextures = { wall: null, rubble: null };
+			return ruinTextures;
+
+		}
+
+		let seed = 4219;
+		const rnd = () => ( seed = ( seed * 16807 ) % 2147483647 ) / 2147483647;
+
+		// 1. Текстура разрушенных бетонных стен (12×12 м на тайл: ~4 этажа × 4 оконных проёма)
+		const S = 512;
+		const wc = document.createElement( 'canvas' );
+		wc.width = wc.height = S;
+		const wctx = wc.getContext( '2d' );
+
+		wctx.fillStyle = '#55524e';
+		wctx.fillRect( 0, 0, S, S );
+
+		// Панели и потёки бетона
+		for ( let i = 0; i < 90; i ++ ) {
+
+			const x = rnd() * S, y = rnd() * S;
+			const w = 18 + rnd() * 75, h = 14 + rnd() * 55;
+			const v = Math.floor( 62 + rnd() * 44 );
+			wctx.fillStyle = `rgba(${v},${v - 2},${v - 5},${0.16 + rnd() * 0.2})`;
+			wctx.fillRect( x, y, w, h );
+
+		}
+
+		// Межэтажные швы
+		for ( let fl = 0; fl < 4; fl ++ ) {
+
+			const y = fl * ( S / 4 );
+			wctx.fillStyle = 'rgba(22,20,18,0.48)';
+			wctx.fillRect( 0, y, S, 4 );
+			wctx.fillStyle = 'rgba(130,126,120,0.18)';
+			wctx.fillRect( 0, y + 4, S, 2 );
+
+		}
+
+		// Выбитые тёмные окна с языками копоти вверх
+		for ( let fl = 0; fl < 4; fl ++ ) {
+
+			for ( let col = 0; col < 4; col ++ ) {
+
+				const wx = col * ( S / 4 ) + 22;
+				const wy = fl * ( S / 4 ) + 26;
+				const ww = 78;
+				const wh = 68;
+
+				// Язык копоти над окном
+				const soot = wctx.createLinearGradient( wx, wy + 12, wx, wy - 44 );
+				soot.addColorStop( 0, 'rgba(14,12,11,0.72)' );
+				soot.addColorStop( 1, 'rgba(14,12,11,0.0)' );
+				wctx.fillStyle = soot;
+				wctx.fillRect( wx - 8, wy - 44, ww + 16, 56 );
+
+				// Чёрный провал выбитого окна
+				wctx.fillStyle = '#151414';
+				wctx.fillRect( wx, wy, ww, wh );
+
+				// Внутренняя тень/остатки рамы
+				wctx.strokeStyle = 'rgba(34,32,30,0.9)';
+				wctx.lineWidth = 4;
+				wctx.strokeRect( wx, wy, ww, wh );
+				if ( rnd() > 0.45 ) {
+
+					wctx.fillStyle = 'rgba(62,58,54,0.65)';
+					wctx.fillRect( wx + ww * 0.48, wy, 3, wh * ( 0.4 + rnd() * 0.6 ) );
+
+				}
+
+			}
+
+		}
+
+		// Трещины по бетону
+		wctx.strokeStyle = 'rgba(16,15,14,0.58)';
+		for ( let k = 0; k < 46; k ++ ) {
+
+			let x = rnd() * S, y = rnd() * S;
+			wctx.lineWidth = 1 + rnd() * 2;
+			wctx.beginPath();
+			wctx.moveTo( x, y );
+			const segs = 3 + Math.floor( rnd() * 5 );
+			for ( let j = 0; j < segs; j ++ ) {
+
+				x += ( rnd() - 0.5 ) * 40;
+				y += ( rnd() - 0.5 ) * 44;
+				wctx.lineTo( x, y );
+
+			}
+
+			wctx.stroke();
+
+		}
+
+		// Зерно пепла и гари
+		const wImg = wctx.getImageData( 0, 0, S, S );
+		const wd = wImg.data;
+		for ( let i = 0; i < S * S; i ++ ) {
+
+			const n = ( rnd() - 0.5 ) * 26;
+			wd[ i * 4 ] = Math.max( 0, Math.min( 255, wd[ i * 4 ] + n ) );
+			wd[ i * 4 + 1 ] = Math.max( 0, Math.min( 255, wd[ i * 4 + 1 ] + n ) );
+			wd[ i * 4 + 2 ] = Math.max( 0, Math.min( 255, wd[ i * 4 + 2 ] + n ) );
+
+		}
+
+		wctx.putImageData( wImg, 0, 0 );
+
+		const wallTex = new THREE.CanvasTexture( wc );
+		wallTex.wrapS = THREE.RepeatWrapping;
+		wallTex.wrapT = THREE.RepeatWrapping;
+		wallTex.colorSpace = THREE.SRGBColorSpace;
+		wallTex.anisotropy = 8;
+
+		// 2. Текстура завалов (битый бетон, щебень, сажа, обломки)
+		const rc = document.createElement( 'canvas' );
+		rc.width = rc.height = S;
+		const rctx = rc.getContext( '2d' );
+
+		rctx.fillStyle = '#33312f';
+		rctx.fillRect( 0, 0, S, S );
+
+		// Пятна гари и серого бетонного крошева
+		for ( let k = 0; k < 240; k ++ ) {
+
+			const x = rnd() * S, y = rnd() * S;
+			const rw = 8 + rnd() * 34, rh = 6 + rnd() * 24;
+			const v = Math.floor( 34 + rnd() * 78 );
+			const warm = rnd() < 0.22 ? 8 : 0;
+			rctx.save();
+			rctx.translate( x, y );
+			rctx.rotate( rnd() * Math.PI );
+			rctx.fillStyle = `rgba(${v + warm},${v},${v - 3},${0.35 + rnd() * 0.45})`;
+			rctx.fillRect( - rw * 0.5, - rh * 0.5, rw, rh );
+			rctx.strokeStyle = 'rgba(15,14,13,0.45)';
+			rctx.lineWidth = 1.2;
+			rctx.strokeRect( - rw * 0.5, - rh * 0.5, rw, rh );
+			rctx.restore();
+
+		}
+
+		// Мелкие куски щебня и тёмные пустоты между обломками
+		for ( let k = 0; k < 900; k ++ ) {
+
+			const x = rnd() * S, y = rnd() * S;
+			const rw = 2 + rnd() * 8, rh = 2 + rnd() * 7;
+			const dark = rnd() < 0.45;
+			const v = dark ? Math.floor( 16 + rnd() * 24 ) : Math.floor( 78 + rnd() * 58 );
+			rctx.fillStyle = `rgba(${v},${v - 1},${v - 3},${0.45 + rnd() * 0.4})`;
+			rctx.fillRect( x, y, rw, rh );
+
+		}
+
+		const rImg = rctx.getImageData( 0, 0, S, S );
+		const rd = rImg.data;
+		for ( let i = 0; i < S * S; i ++ ) {
+
+			const n = ( rnd() - 0.5 ) * 28;
+			rd[ i * 4 ] = Math.max( 0, Math.min( 255, rd[ i * 4 ] + n ) );
+			rd[ i * 4 + 1 ] = Math.max( 0, Math.min( 255, rd[ i * 4 + 1 ] + n ) );
+			rd[ i * 4 + 2 ] = Math.max( 0, Math.min( 255, rd[ i * 4 + 2 ] + n ) );
+
+		}
+
+		rctx.putImageData( rImg, 0, 0 );
+
+		const rubbleTex = new THREE.CanvasTexture( rc );
+		rubbleTex.wrapS = THREE.RepeatWrapping;
+		rubbleTex.wrapT = THREE.RepeatWrapping;
+		rubbleTex.colorSpace = THREE.SRGBColorSpace;
+		rubbleTex.anisotropy = 8;
+
+		ruinTextures = { wall: wallTex, rubble: rubbleTex };
+		return ruinTextures;
 
 	}
 
@@ -693,12 +1064,14 @@ export function activate( api ) {
 
 	}
 
-	// Реалистичный пепельно-оплавленный шейдер самой воронки (вместо бурой земли)
+	// Реалистичный пепельно-оплавленный шейдер самой воронки (тёмный оплавленный шлак + слоистый пепел)
 	function createAshCraterMaterial( cx, cz, craterR ) {
 
 		const mat = new THREE.ShaderMaterial( {
 			side: THREE.DoubleSide,
+			fog: true,
 			uniforms: {
+				...THREE.UniformsUtils.clone( THREE.UniformsLib.fog ),
 				uCenter: { value: new THREE.Vector2( cx, cz ) },
 				uRadius: { value: craterR },
 				uHeat: { value: 1.0 },
@@ -709,12 +1082,15 @@ export function activate( api ) {
 				varying vec3 vWorldPos;
 				varying vec3 vNormalW;
 				varying float vRadial;
+				#include <fog_pars_vertex>
 				void main() {
 					vRadial = uv.y;
 					vec4 wp = modelMatrix * vec4( position, 1.0 );
 					vWorldPos = wp.xyz;
 					vNormalW = normalize( mat3( modelMatrix ) * normal );
-					gl_Position = projectionMatrix * viewMatrix * wp;
+					vec4 mvPosition = viewMatrix * wp;
+					gl_Position = projectionMatrix * mvPosition;
+					#include <fog_vertex>
 				}
 			`,
 			fragmentShader: /* glsl */`
@@ -726,6 +1102,7 @@ export function activate( api ) {
 				varying vec3 vWorldPos;
 				varying vec3 vNormalW;
 				varying float vRadial;
+				#include <fog_pars_fragment>
 
 				float hash( vec2 p ) {
 					return fract( sin( dot( p, vec2( 127.1, 311.7 ) ) ) * 43758.5453 );
@@ -746,80 +1123,102 @@ export function activate( api ) {
 					float ang = atan( rel.y, rel.x );
 					float r = clamp( vRadial, 0.0, 1.0 );
 
-					float ashDrift = vnoise( vWorldPos.xz * 0.045 ) * 0.65 + vnoise( vWorldPos.xz * 0.14 ) * 0.35;
-					float fineAsh = vnoise( vWorldPos.xz * 0.65 );
-					float rays = 0.5 + 0.5 * sin( ang * 18.0 + ashDrift * 4.0 ) * cos( ang * 9.0 - r * 3.5 );
+					float macro = vnoise( vWorldPos.xz * 0.025 );
+					float med = vnoise( vWorldPos.xz * 0.11 );
+					float grit = vnoise( vWorldPos.xz * 0.48 );
+					float micro = vnoise( vWorldPos.xz * 1.9 );
+					float fbm = macro * 0.42 + med * 0.30 + grit * 0.18 + micro * 0.10;
 
-					vec3 glassBlack = vec3( 0.055, 0.052, 0.052 );
-					vec3 charred = vec3( 0.11, 0.105, 0.10 );
-					vec3 ashMid = vec3( 0.32, 0.315, 0.305 );
-					vec3 ashLight = vec3( 0.56, 0.54, 0.51 );
+					// Радиальные борозды выброса от эпицентра
+					float radialStreaks = 0.5 + 0.5 * sin( ang * 26.0 + macro * 3.2 ) * cos( ang * 11.0 - r * 4.5 );
+					float slopeBand = smoothstep( 0.45, 0.92, r );
 
-					float centerZone = 1.0 - smoothstep( 0.08, 0.45, r );
-					float ashPatch = smoothstep( 0.30, 0.74, ashDrift * 0.7 + fineAsh * 0.3 + rays * 0.16 );
-					float rimSoot = smoothstep( 0.68, 0.98, r ) * ( 0.45 + 0.55 * rays );
+					vec3 glassBlack = vec3( 0.042, 0.040, 0.041 );
+					vec3 slagDark = vec3( 0.095, 0.090, 0.088 );
+					vec3 ashChar = vec3( 0.175, 0.168, 0.162 );
+					vec3 ashDust = vec3( 0.285, 0.275, 0.262 );
 
-					vec3 baseCol = mix( charred, ashMid, ashPatch );
-					baseCol = mix( baseCol, ashLight, smoothstep( 0.52, 0.86, ashDrift * 0.6 + fineAsh * 0.4 ) * ( 1.0 - centerZone * 0.7 ) * 0.78 );
-					baseCol = mix( baseCol, charred * 0.85, rimSoot * 0.45 );
-					baseCol = mix( baseCol, glassBlack, centerZone * 0.78 );
+					float centerZone = 1.0 - smoothstep( 0.06, 0.42, r );
+					vec3 baseCol = mix( slagDark, ashChar, smoothstep( 0.25, 0.78, fbm * 0.78 + radialStreaks * 0.22 ) );
+					baseCol = mix( baseCol, ashDust, smoothstep( 0.48, 0.88, fbm ) * slopeBand * 0.65 );
+					baseCol = mix( baseCol, glassBlack, centerZone * ( 0.72 + 0.22 * ( 1.0 - grit ) ) );
+					// Тонкое зерно шлака и щебня
+					baseCol *= 0.86 + micro * 0.28;
 
 					vec3 nrm = normalize( vNormalW );
 					float sunLit = max( dot( nrm, uSunDir ), 0.0 );
-					float hemi = 0.44 + 0.56 * clamp( nrm.y * 0.5 + 0.5, 0.0, 1.0 );
-					vec3 col = baseCol * ( hemi * 0.78 + sunLit * 0.80 );
+					float hemi = 0.46 + 0.54 * clamp( nrm.y * 0.5 + 0.5, 0.0, 1.0 );
+					vec3 col = baseCol * ( hemi * 0.80 + sunLit * 0.82 );
 
-					float crackPattern = abs( vnoise( vWorldPos.xz * 0.13 ) - 0.5 ) * 2.0;
-					float cracks = smoothstep( 0.16, 0.02, crackPattern );
+					float crackPattern = abs( vnoise( vWorldPos.xz * 0.11 + vec2( macro * 1.4 ) ) - 0.5 ) * 2.0;
+					float cracks = smoothstep( 0.13, 0.015, crackPattern );
 					float pulse = 0.85 + 0.15 * sin( uTime * 2.2 + r * 8.0 );
-					float heatHere = uHeat * ( centerZone * 0.95 + ( 1.0 - r ) * 0.28 ) * pulse;
-					vec3 emberCol = mix( vec3( 0.92, 0.20, 0.02 ), vec3( 1.0, 0.74, 0.26 ), clamp( heatHere, 0.0, 1.0 ) );
-					float glowMask = clamp( cracks * heatHere * 1.35 + centerZone * heatHere * 0.40, 0.0, 1.0 );
+					float heatHere = uHeat * ( centerZone * 0.95 + ( 1.0 - r ) * 0.26 ) * pulse;
+					vec3 emberCol = mix( vec3( 0.90, 0.18, 0.02 ), vec3( 1.0, 0.72, 0.24 ), clamp( heatHere, 0.0, 1.0 ) );
+					float glowMask = clamp( cracks * heatHere * 1.35 + centerZone * heatHere * 0.35, 0.0, 1.0 );
 					col = mix( col, emberCol, glowMask );
 
 					gl_FragColor = vec4( col, 1.0 );
+					#include <fog_fragment>
 					#include <colorspace_fragment>
 				}
 			`,
 		} );
-		mat.customProgramCacheKey = () => 'nuke-ash-crater-v1';
+		mat.customProgramCacheKey = () => 'nuke-ash-crater-v2';
 		return mat;
 
 	}
 
-	function createAshBlanketMaterial() {
+	// Выжженная земля и фактурный пепел строго по рельефу: плотно перекрывает спутник в зоне сноса (blastR)
+	// и плавно сходит на нет к внешнему радиусу (ashR), вырезая все кратеры
+	function createAshBlanketMaterial( cx, cz, craterR, blastR, ashR ) {
+
+		const craterArr = [];
+		for ( let i = 0; i < 16; i ++ ) craterArr.push( new THREE.Vector4( 0, 0, - 1, 0 ) );
 
 		const mat = new THREE.ShaderMaterial( {
 			transparent: true,
 			depthWrite: false,
+			fog: true,
 			polygonOffset: true,
-			polygonOffsetFactor: - 2,
+			polygonOffsetFactor: - 3,
+			polygonOffsetUnits: - 12,
 			uniforms: {
+				...THREE.UniformsUtils.clone( THREE.UniformsLib.fog ),
+				uCenter: { value: new THREE.Vector2( cx, cz ) },
+				uCraterR: { value: craterR },
+				uBlastR: { value: blastR },
+				uAshR: { value: ashR },
 				uHeat: { value: 0.75 },
 				uSunDir: { value: new THREE.Vector3( 0.45, 0.6, - 0.55 ).normalize() },
+				uCraters: { value: craterArr },
+				uCraterCount: { value: 0 },
 			},
 			vertexShader: /* glsl */`
-				attribute float aAlpha;
-				attribute float aRadial;
-				varying float vAlpha;
-				varying float vRadial;
 				varying vec3 vNormalW;
-				varying vec2 vXZ;
+				varying vec2 vWorldXZ;
+				#include <fog_pars_vertex>
 				void main() {
-					vAlpha = aAlpha;
-					vRadial = aRadial;
-					vXZ = position.xz;
+					vec4 wp = modelMatrix * vec4( position, 1.0 );
+					vWorldXZ = wp.xz;
 					vNormalW = normalize( mat3( modelMatrix ) * normal );
-					gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+					vec4 mvPosition = viewMatrix * wp;
+					gl_Position = projectionMatrix * mvPosition;
+					#include <fog_vertex>
 				}
 			`,
 			fragmentShader: /* glsl */`
+				uniform vec2 uCenter;
+				uniform float uCraterR;
+				uniform float uBlastR;
+				uniform float uAshR;
 				uniform float uHeat;
 				uniform vec3 uSunDir;
-				varying float vAlpha;
-				varying float vRadial;
+				uniform vec4 uCraters[16];
+				uniform int uCraterCount;
 				varying vec3 vNormalW;
-				varying vec2 vXZ;
+				varying vec2 vWorldXZ;
+				#include <fog_pars_fragment>
 
 				float hash( vec2 p ) {
 					return fract( sin( dot( p, vec2( 127.1, 311.7 ) ) ) * 43758.5453 );
@@ -836,40 +1235,567 @@ export function activate( api ) {
 				}
 
 				void main() {
-					float ang = atan( vXZ.y, vXZ.x );
-					float n1 = vnoise( vXZ * 0.022 );
-					float n2 = vnoise( vXZ * 0.095 );
-					float rays = 0.65 + 0.35 * sin( ang * 23.0 + n1 * 4.5 ) * cos( ang * 9.0 + vRadial * 5.0 );
+					// Вырезаем все кратеры (включая последующие удары поверх старого пепелища)
+					for ( int i = 0; i < 16; i ++ ) {
+						if ( i >= uCraterCount ) break;
+						vec2 cd = vWorldXZ - uCraters[ i ].xy;
+						float cr = uCraters[ i ].z * 0.992;
+						if ( dot( cd, cd ) < cr * cr ) discard;
+					}
 
-					vec3 sootCol = vec3( 0.09, 0.085, 0.082 );
-					vec3 ashGray = vec3( 0.36, 0.35, 0.34 );
-					vec3 ashPale = vec3( 0.60, 0.58, 0.55 );
+					vec2 rel = vWorldXZ - uCenter;
+					float dist = length( rel );
+					if ( dist < uCraterR * 0.992 || dist > uAshR ) discard;
 
-					// От обугленного эпицентра к обширному слою серого и светлого пепла на соседних кварталах
-					float ashMix = smoothstep( 0.06, 0.55, vRadial * 0.72 + n1 * 0.42 );
-					vec3 col = mix( sootCol, ashGray, ashMix );
-					col = mix( col, ashPale, smoothstep( 0.46, 0.85, n1 * 0.55 + n2 * 0.45 ) * ( 0.45 + 0.55 * vRadial ) * 0.82 );
+					float ang = atan( rel.y, rel.x );
+
+					// Многомасштабный шум: пятна гари (~60м), сугробы пепла (~12м), крошка бетона (~2.5м), мелкое зерно (~0.6м)
+					float nMacro = vnoise( vWorldXZ * 0.017 );
+					float nMed = vnoise( vWorldXZ * 0.082 );
+					float nRubble = vnoise( vWorldXZ * 0.38 );
+					float nGrit = vnoise( vWorldXZ * 1.55 );
+					float fbm = nMacro * 0.40 + nMed * 0.30 + nRubble * 0.19 + nGrit * 0.11;
+
+					// Радиальные полосы выжигания от ударной волны
+					float streak = 0.5 + 0.5 * sin( ang * 29.0 + nMacro * 4.2 ) * cos( ang * 13.0 - dist * 0.012 );
+					float rBlast = clamp( ( dist - uCraterR ) / max( 1.0, uBlastR - uCraterR ), 0.0, 1.0 );
+					float rOuter = clamp( ( dist - uBlastR ) / max( 1.0, uAshR - uBlastR ), 0.0, 1.0 );
+
+					// Палитра: обугленная сажа у эпицентра -> тёмный пепел и бетонная пыль в зоне сноса -> пыльный налёт снаружи
+					vec3 scorchDark = vec3( 0.082, 0.078, 0.076 );
+					vec3 ashChar = vec3( 0.165, 0.160, 0.155 );
+					vec3 ashMid = vec3( 0.275, 0.268, 0.258 );
+					vec3 concreteDust = vec3( 0.405, 0.395, 0.380 );
+
+					vec3 col = mix( scorchDark, ashChar, smoothstep( 0.05, 0.55, rBlast * 0.8 + nMacro * 0.35 ) );
+					col = mix( col, ashMid, smoothstep( 0.28, 0.78, fbm * 0.78 + streak * 0.22 ) * ( 0.38 + 0.62 * rBlast ) );
+					col = mix( col, concreteDust, smoothstep( 0.54, 0.88, nMed * 0.55 + nRubble * 0.45 ) * ( 0.25 + 0.75 * rBlast ) * 0.55 );
+
+					// Тёмные подпалины и мелкая крошка щебня — убирают ощущение «плоского дыма»
+					float charPatch = smoothstep( 0.62, 0.90, nMacro * 0.6 + ( 1.0 - nMed ) * 0.4 ) * ( 1.0 - rOuter );
+					col = mix( col, scorchDark * 0.85, charPatch * 0.42 );
+					col *= 0.82 + nRubble * 0.20 + nGrit * 0.16;
 
 					vec3 nrm = normalize( vNormalW );
 					float sunLit = max( dot( nrm, uSunDir ), 0.0 );
-					col *= 0.66 + sunLit * 0.52;
+					float hemi = 0.54 + 0.46 * clamp( nrm.y * 0.5 + 0.5, 0.0, 1.0 );
+					col *= hemi * 0.74 + sunLit * 0.66;
 
-					float glow = uHeat * ( 1.0 - smoothstep( 0.0, 0.22, vRadial ) ) * smoothstep( 0.55, 0.9, n2 );
-					col += vec3( 0.95, 0.28, 0.04 ) * glow * 0.75;
+					// Остывающее тление у самого края воронки
+					float glow = uHeat * ( 1.0 - smoothstep( 0.0, 0.20, rBlast ) ) * smoothstep( 0.56, 0.88, nMed * 0.6 + nRubble * 0.4 );
+					col += vec3( 0.95, 0.26, 0.04 ) * glow * 0.72;
 
-					float edgeFade = clamp( vAlpha * ( 0.76 + 0.34 * rays ), 0.0, 0.95 );
-					gl_FragColor = vec4( col, edgeFade );
+					// Вся зона сноса (до blastR) — 100% плотно закрывает спутниковые крыши;
+					// снаружи blastR — органичный рваный край, плавно уходящий в нетронутые кварталы
+					float jitter = ( nMacro - 0.5 ) * 0.28 + ( streak - 0.5 ) * 0.16;
+					float alpha = 1.0 - smoothstep( 0.02, 0.96, rOuter + jitter * smoothstep( 0.0, 0.25, rOuter ) );
+					if ( alpha < 0.01 ) discard;
+
+					gl_FragColor = vec4( col, alpha );
+					#include <fog_fragment>
 					#include <colorspace_fragment>
 				}
 			`,
 		} );
-		mat.customProgramCacheKey = () => 'nuke-ash-blanket-v1';
+		mat.customProgramCacheKey = () => 'nuke-ash-blanket-v2';
 		return mat;
 
 	}
 
-	// Масштабное пепелище вокруг компактной воронки: вал выброса, широкое поле пепла (до ashR), руины и тлеющие дымки
-	function createAshAftermath( world, cx, cz, craterR, blastR, ashR, craterMesh, craterAshMat, blanketMat ) {
+	// Материал рельефного вала выброса у края воронки (плавно стыкуется с воронкой и пепельным слоем)
+	function createCraterLipMaterial( cx, cz, craterR ) {
+
+		const mat = new THREE.ShaderMaterial( {
+			transparent: true,
+			depthWrite: false,
+			fog: true,
+			polygonOffset: true,
+			polygonOffsetFactor: - 4,
+			polygonOffsetUnits: - 16,
+			uniforms: {
+				...THREE.UniformsUtils.clone( THREE.UniformsLib.fog ),
+				uCenter: { value: new THREE.Vector2( cx, cz ) },
+				uCraterR: { value: craterR },
+				uHeat: { value: 0.85 },
+				uSunDir: { value: new THREE.Vector3( 0.45, 0.6, - 0.55 ).normalize() },
+			},
+			vertexShader: /* glsl */`
+				attribute float aAlpha;
+				attribute float aRadial;
+				varying float vAlpha;
+				varying float vRadial;
+				varying vec3 vNormalW;
+				varying vec2 vWorldXZ;
+				#include <fog_pars_vertex>
+				void main() {
+					vAlpha = aAlpha;
+					vRadial = aRadial;
+					vec4 wp = modelMatrix * vec4( position, 1.0 );
+					vWorldXZ = wp.xz;
+					vNormalW = normalize( mat3( modelMatrix ) * normal );
+					vec4 mvPosition = viewMatrix * wp;
+					gl_Position = projectionMatrix * mvPosition;
+					#include <fog_vertex>
+				}
+			`,
+			fragmentShader: /* glsl */`
+				uniform vec2 uCenter;
+				uniform float uCraterR;
+				uniform float uHeat;
+				uniform vec3 uSunDir;
+				varying float vAlpha;
+				varying float vRadial;
+				varying vec3 vNormalW;
+				varying vec2 vWorldXZ;
+				#include <fog_pars_fragment>
+
+				float hash( vec2 p ) {
+					return fract( sin( dot( p, vec2( 127.1, 311.7 ) ) ) * 43758.5453 );
+				}
+				float vnoise( vec2 p ) {
+					vec2 i = floor( p );
+					vec2 f = fract( p );
+					f = f * f * ( 3.0 - 2.0 * f );
+					return mix(
+						mix( hash( i ), hash( i + vec2( 1.0, 0.0 ) ), f.x ),
+						mix( hash( i + vec2( 0.0, 1.0 ) ), hash( i + vec2( 1.0, 1.0 ) ), f.x ),
+						f.y
+					);
+				}
+
+				void main() {
+					float n1 = vnoise( vWorldXZ * 0.06 );
+					float n2 = vnoise( vWorldXZ * 0.32 );
+					float n3 = vnoise( vWorldXZ * 1.4 );
+					float fbm = n1 * 0.50 + n2 * 0.32 + n3 * 0.18;
+
+					vec3 sootCol = vec3( 0.085, 0.080, 0.078 );
+					vec3 rockAsh = vec3( 0.215, 0.205, 0.195 );
+					vec3 ridgeDust = vec3( 0.31, 0.298, 0.282 );
+
+					vec3 col = mix( sootCol, rockAsh, smoothstep( 0.20, 0.78, fbm ) );
+					col = mix( col, ridgeDust, smoothstep( 0.55, 0.88, fbm ) * ( 1.0 - abs( vRadial - 0.32 ) * 2.0 ) * 0.45 );
+					col *= 0.85 + n3 * 0.28;
+
+					vec3 nrm = normalize( vNormalW );
+					float sunLit = max( dot( nrm, uSunDir ), 0.0 );
+					float hemi = 0.48 + 0.52 * clamp( nrm.y * 0.5 + 0.5, 0.0, 1.0 );
+					col *= hemi * 0.78 + sunLit * 0.76;
+
+					float glow = uHeat * ( 1.0 - smoothstep( 0.0, 0.48, vRadial ) ) * smoothstep( 0.58, 0.90, n2 );
+					col += vec3( 0.95, 0.26, 0.04 ) * glow * 0.65;
+
+					float a = clamp( vAlpha, 0.0, 1.0 );
+					if ( a < 0.01 ) discard;
+
+					gl_FragColor = vec4( col, a );
+					#include <fog_fragment>
+					#include <colorspace_fragment>
+				}
+			`,
+		} );
+		mat.customProgramCacheKey = () => 'nuke-crater-lip-v1';
+		return mat;
+
+	}
+
+	// Построение 3D-руин по точным полигонам снесённых домов (removedB.specs):
+	// ближе к воронке — завалы и обугленные фундаменты, дальше — рваные закопчённые остовы стен.
+	// Всё собирается в 2 объединённых меша (стены + завалы) — всего 2 draw call на сотни домов!
+	function buildRuinsFromSpecs( world, specs, cx, cz, craterR, blastR, geometries, materials ) {
+
+		const anchors = [];
+		if ( ! Array.isArray( specs ) || ! specs.length ) return { meshes: [], anchors };
+
+		const wallPos = [], wallNorm = [], wallUv = [], wallCol = [];
+		const rubPos = [], rubNorm = [], rubUv = [], rubCol = [];
+
+		const pushWallTri = ( ax, ay, az, au, av, ar, ag, ab, bx, by, bz, bu, bv, br, bg, bb, cx0, cy0, cz0, cu, cv, cr, cg, cb, nx, ny, nz ) => {
+
+			wallPos.push( ax, ay, az, bx, by, bz, cx0, cy0, cz0 );
+			wallNorm.push( nx, ny, nz, nx, ny, nz, nx, ny, nz );
+			wallUv.push( au, av, bu, bv, cu, cv );
+			wallCol.push( ar, ag, ab, br, bg, bb, cr, cg, cb );
+
+		};
+
+		const pushRubTri = ( ax, ay, az, ar, ag, ab, bx, by, bz, br, bg, bb, cx0, cy0, cz0, cr, cg, cb ) => {
+
+			const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+			const e2x = cx0 - ax, e2y = cy0 - ay, e2z = cz0 - az;
+			let nx = e1y * e2z - e1z * e2y;
+			let ny = e1z * e2x - e1x * e2z;
+			let nz = e1x * e2y - e1y * e2x;
+			const len = Math.hypot( nx, ny, nz );
+			if ( len > 1e-5 ) { nx /= len; ny /= len; nz /= len; }
+			else { nx = 0; ny = 1; nz = 0; }
+			if ( ny < 0 ) { nx = - nx; ny = - ny; nz = - nz; }
+
+			rubPos.push( ax, ay, az, bx, by, bz, cx0, cy0, cz0 );
+			rubNorm.push( nx, ny, nz, nx, ny, nz, nx, ny, nz );
+			rubUv.push( ax / 10, az / 10, bx / 10, bz / 10, cx0 / 10, cz0 / 10 );
+			rubCol.push( ar, ag, ab, br, bg, bb, cr, cg, cb );
+
+		};
+
+		const pushRubQuad = ( ax, ay, az, bx, by, bz, cx0, cy0, cz0, dx, dy, dz, nx, ny, nz, cBot, cTop ) => {
+
+			rubPos.push( ax, ay, az, bx, by, bz, cx0, cy0, cz0 );
+			rubNorm.push( nx, ny, nz, nx, ny, nz, nx, ny, nz );
+			rubUv.push( ax / 10, ay / 10, bx / 10, by / 10, cx0 / 10, cy0 / 10 );
+			rubCol.push( cBot, cBot * 0.98, cBot * 0.96, cBot, cBot * 0.98, cBot * 0.96, cTop, cTop * 0.98, cTop * 0.96 );
+
+			rubPos.push( ax, ay, az, cx0, cy0, cz0, dx, dy, dz );
+			rubNorm.push( nx, ny, nz, nx, ny, nz, nx, ny, nz );
+			rubUv.push( ax / 10, ay / 10, cx0 / 10, cy0 / 10, dx / 10, dy / 10 );
+			rubCol.push( cBot, cBot * 0.98, cBot * 0.96, cTop, cTop * 0.98, cTop * 0.96, cTop, cTop * 0.98, cTop * 0.96 );
+
+		};
+
+		const ringArea = ( ring ) => {
+
+			let a = 0;
+			for ( let i = 0, n = ring.length; i < n; i ++ ) {
+
+				const p = ring[ i ], q = ring[ ( i + 1 ) % n ];
+				a += p[ 0 ] * q[ 1 ] - q[ 0 ] * p[ 1 ];
+
+			}
+
+			return a * 0.5;
+
+		};
+
+		const safeCraterR = craterR * 1.03;
+
+		for ( let sIdx = 0; sIdx < specs.length; sIdx ++ ) {
+
+			const spec = specs[ sIdx ];
+			const outer = spec?.outer;
+			if ( ! outer || outer.length < 3 ) continue;
+
+			// Центроид и габариты здания
+			let sx = 0, sz = 0;
+			let minX = Infinity, maxX = - Infinity, minZ = Infinity, maxZ = - Infinity;
+			for ( let i = 0; i < outer.length; i ++ ) {
+
+				const px = outer[ i ][ 0 ], pz = outer[ i ][ 1 ];
+				sx += px;
+				sz += pz;
+				if ( px < minX ) minX = px;
+				if ( px > maxX ) maxX = px;
+				if ( pz < minZ ) minZ = pz;
+				if ( pz > maxZ ) maxZ = pz;
+
+			}
+
+			const bx = sx / outer.length;
+			const bz = sz / outer.length;
+			const dx = bx - cx;
+			const dz = bz - cz;
+			const dist = Math.hypot( dx, dz );
+			if ( dist < safeCraterR ) continue; // испарено внутри воронки
+
+			// Пропускаем дома, чьи углы глубоко висят над краем воронки
+			let insideCrater = false;
+			for ( let i = 0; i < outer.length; i ++ ) {
+
+				if ( Math.hypot( outer[ i ][ 0 ] - cx, outer[ i ][ 1 ] - cz ) < craterR * 0.97 ) {
+
+					insideCrater = true;
+					break;
+
+				}
+
+			}
+
+			if ( insideCrater ) continue;
+
+			const dirX = dist > 1e-3 ? dx / dist : 1;
+			const dirZ = dist > 1e-3 ? dz / dist : 0;
+			const u = THREE.MathUtils.clamp( ( dist - craterR ) / Math.max( 1, blastR - craterR ), 0, 1 );
+			const origH = Math.max( 3.2, ( spec.top ?? 0 ) - ( spec.ground ?? 0 ) );
+			const bRadius = Math.max( 4, Math.hypot( maxX - minX, maxZ - minZ ) * 0.5 );
+			const bSeed = hash2( bx * 0.13, bz * 0.13 );
+
+			// Высота завала внутри контура здания (пропорциональна исходной этажности)
+			const moundPeak = u < 0.36
+				? THREE.MathUtils.clamp( 1.2 + origH * 0.12 + bSeed * 1.6, 1.1, 5.4 )
+				: THREE.MathUtils.clamp( 0.95 + origH * 0.08 + bSeed * 1.1, 0.95, 3.8 );
+			const edgeH = THREE.MathUtils.clamp( 0.50 + origH * 0.025 + bSeed * 0.55, 0.50, 1.75 );
+
+			// Оттенок копоти: темнее у воронки, пыльно-бетонный ближе к краю
+			const rubShadeBase = THREE.MathUtils.lerp( 0.44, 0.74, u );
+			const rubShadePeak = Math.min( 0.95, rubShadeBase * 1.22 );
+
+			// 1. Завал/фундамент по точному полигону дома (полностью закрывает крышу на спутнике)
+			const contour = outer.map( ( p ) => new THREE.Vector2( p[ 0 ], p[ 1 ] ) );
+			const holes = ( spec.holes || [] ).map( ( h ) => h.map( ( p ) => new THREE.Vector2( p[ 0 ], p[ 1 ] ) ) );
+			let faces = [];
+			try {
+
+				faces = THREE.ShapeUtils.triangulateShape( contour, holes );
+
+			} catch {
+
+				faces = [];
+
+			}
+
+			if ( faces.length ) {
+
+				const all = contour.concat( ...holes );
+				const vertY = new Float32Array( all.length );
+				for ( let i = 0; i < all.length; i ++ ) {
+
+					const px = all[ i ].x, pz = all[ i ].y;
+					const gy = world.baseHeightAt( px, pz );
+					const j = hash2( px * 0.31, pz * 0.31 );
+					vertY[ i ] = gy + edgeH * ( 0.72 + j * 0.56 );
+
+				}
+
+				for ( let fIdx = 0; fIdx < faces.length; fIdx ++ ) {
+
+					let [ i0, i1, i2 ] = faces[ fIdx ];
+					const p0 = all[ i0 ], p1 = all[ i1 ], p2 = all[ i2 ];
+					const cross = ( p1.x - p0.x ) * ( p2.y - p0.y ) - ( p1.y - p0.y ) * ( p2.x - p0.x );
+					if ( cross > 0 ) [ i1, i2 ] = [ i2, i1 ];
+					const a = all[ i0 ], b = all[ i1 ], c = all[ i2 ];
+					const ax = a.x - cx, ay = vertY[ i0 ], az = a.y - cz;
+					const bpx = b.x - cx, bpy = vertY[ i1 ], bpz = b.y - cz;
+					const cpx = c.x - cx, cpy = vertY[ i2 ], cpz = c.y - cz;
+
+					const triArea = Math.abs( cross ) * 0.5;
+					const cEdge = rubShadeBase * ( 0.85 + 0.25 * hash2( a.x * 0.17, a.y * 0.17 ) );
+
+					if ( triArea > 14 ) {
+
+						// Разбиваем крупный треугольник через приподнятый центр — получается объёмная куча завала без щелей
+						const mxW = ( a.x + b.x + c.x ) / 3;
+						const mzW = ( a.y + b.y + c.y ) / 3;
+						const mNoise = 0.62 + 0.38 * hash2( mxW * 0.21, mzW * 0.21 );
+						const my = world.baseHeightAt( mxW, mzW ) + moundPeak * mNoise;
+						const mx = mxW - cx, mz = mzW - cz;
+						const cPeak = rubShadePeak * ( 0.88 + 0.22 * mNoise );
+
+						pushRubTri( ax, ay, az, cEdge, cEdge * 0.98, cEdge * 0.95, bpx, bpy, bpz, cEdge, cEdge * 0.98, cEdge * 0.95, mx, my, mz, cPeak, cPeak * 0.98, cPeak * 0.95 );
+						pushRubTri( bpx, bpy, bpz, cEdge, cEdge * 0.98, cEdge * 0.95, cpx, cpy, cpz, cEdge, cEdge * 0.98, cEdge * 0.95, mx, my, mz, cPeak, cPeak * 0.98, cPeak * 0.95 );
+						pushRubTri( cpx, cpy, cpz, cEdge, cEdge * 0.98, cEdge * 0.95, ax, ay, az, cEdge, cEdge * 0.98, cEdge * 0.95, mx, my, mz, cPeak, cPeak * 0.98, cPeak * 0.95 );
+
+					} else {
+
+						pushRubTri(
+							ax, ay, az, cEdge, cEdge * 0.98, cEdge * 0.95,
+							bpx, bpy, bpz, cEdge, cEdge * 0.98, cEdge * 0.95,
+							cpx, cpy, cpz, cEdge, cEdge * 0.98, cEdge * 0.95,
+						);
+
+					}
+
+				}
+
+			}
+
+			// Юбка фундамента по периметру (уходит в землю на склонах, чтобы завал не висел в воздухе)
+			const areaSign = ringArea( outer ) >= 0 ? 1 : - 1;
+			for ( let i = 0, n = outer.length; i < n; i ++ ) {
+
+				const p0 = outer[ i ];
+				const p1 = outer[ ( i + 1 ) % n ];
+				const ex = p1[ 0 ] - p0[ 0 ];
+				const ez = p1[ 1 ] - p0[ 1 ];
+				const len = Math.hypot( ex, ez );
+				if ( len < 0.05 ) continue;
+
+				const nx = areaSign * ( ez / len );
+				const nz = areaSign * ( - ex / len );
+				const g0 = world.baseHeightAt( p0[ 0 ], p0[ 1 ] );
+				const g1 = world.baseHeightAt( p1[ 0 ], p1[ 1 ] );
+				const y0Top = g0 + edgeH * ( 0.72 + hash2( p0[ 0 ] * 0.31, p0[ 1 ] * 0.31 ) * 0.56 );
+				const y1Top = g1 + edgeH * ( 0.72 + hash2( p1[ 0 ] * 0.31, p1[ 1 ] * 0.31 ) * 0.56 );
+				const x0 = p0[ 0 ] - cx, z0 = p0[ 1 ] - cz;
+				const x1 = p1[ 0 ] - cx, z1 = p1[ 1 ] - cz;
+
+				if ( areaSign > 0 ) {
+
+					pushRubQuad( x0, g0 - 0.85, z0, x1, g1 - 0.85, z1, x1, y1Top, z1, x0, y0Top, z0, nx, 0, nz, rubShadeBase * 0.62, rubShadeBase * 0.92 );
+
+				} else {
+
+					pushRubQuad( x1, g1 - 0.85, z1, x0, g0 - 0.85, z0, x0, y0Top, z0, x1, y1Top, z1, nx, 0, nz, rubShadeBase * 0.62, rubShadeBase * 0.92 );
+
+				}
+
+			}
+
+			// 2. Рваные остовы стен (в средней/внешней зоне и у высоких домов ближе к эпицентру)
+			const wantWalls = u >= 0.30 ? ( origH >= 4.5 || u >= 0.48 ) : ( origH >= 15 && u >= 0.14 );
+			if ( wantWalls ) {
+
+				const surviveFrac = u < 0.30
+					? THREE.MathUtils.lerp( 0.10, 0.20, ( u - 0.14 ) / 0.16 )
+					: THREE.MathUtils.lerp( 0.18, 0.54, THREE.MathUtils.smoothstep( u, 0.30, 1.0 ) );
+				const maxWallH = THREE.MathUtils.clamp( origH * surviveFrac, 2.4, Math.min( origH * 0.72, 22.0 ) );
+
+				// Закопчённый оттенок исходного здания
+				_c.setHex( typeof spec.color === 'number' ? spec.color : 0x7a7672 );
+				const scorchK = THREE.MathUtils.lerp( 0.38, 0.68, u );
+				const wallR = ( _c.r * 0.38 + 0.42 ) * scorchK;
+				const wallG = ( _c.g * 0.38 + 0.41 ) * scorchK;
+				const wallB = ( _c.b * 0.38 + 0.39 ) * scorchK;
+
+				let perimU = 0;
+				for ( let i = 0, n = outer.length; i < n; i ++ ) {
+
+					const p0 = outer[ i ];
+					const p1 = outer[ ( i + 1 ) % n ];
+					const ex = p1[ 0 ] - p0[ 0 ];
+					const ez = p1[ 1 ] - p0[ 1 ];
+					const edgeLen = Math.hypot( ex, ez );
+					if ( edgeLen < 0.3 ) continue;
+
+					const nx = areaSign * ( ez / edgeLen );
+					const nz = areaSign * ( - ex / edgeLen );
+					// Стены, обращённые к эпицентру, снесены сильнее; тыльные держатся выше
+					const blastFace = nx * ( - dirX ) + nz * ( - dirZ );
+					const blastMul = THREE.MathUtils.clamp( 1.0 - Math.max( 0, blastFace ) * ( 0.62 - u * 0.26 ), 0.16, 1.12 );
+
+					const nSeg = Math.min( 8, Math.max( 1, Math.ceil( edgeLen / 7.0 ) ) );
+					for ( let k = 0; k < nSeg; k ++ ) {
+
+						const t0 = k / nSeg;
+						const t1 = ( k + 1 ) / nSeg;
+						const wx0 = p0[ 0 ] + ex * t0, wz0 = p0[ 1 ] + ez * t0;
+						const wx1 = p0[ 0 ] + ex * t1, wz1 = p0[ 1 ] + ez * t1;
+						const segLen = edgeLen / nSeg;
+
+						// Проломы в стенах на ударной стороне
+						const segHash = hash2( ( wx0 + wx1 ) * 0.19, ( wz0 + wz1 ) * 0.19 );
+						const breached = ( blastFace > 0.25 && segHash < ( 0.58 - u * 0.32 ) ) || ( u < 0.34 && segHash < 0.45 );
+						if ( breached ) {
+
+							perimU += segLen;
+							continue;
+
+						}
+
+						const corner0 = k === 0 ? 1.18 : 0.88;
+						const corner1 = k + 1 === nSeg ? 1.18 : 0.88;
+						const j0 = 0.45 + 0.72 * hash2( wx0 * 0.27, wz0 * 0.27 );
+						const j1 = 0.45 + 0.72 * hash2( wx1 * 0.27, wz1 * 0.27 );
+
+						const h0 = Math.max( edgeH + 0.3, Math.min( maxWallH * 1.15, maxWallH * blastMul * corner0 * j0 ) );
+						const h1 = Math.max( edgeH + 0.3, Math.min( maxWallH * 1.15, maxWallH * blastMul * corner1 * j1 ) );
+
+						const g0 = world.baseHeightAt( wx0, wz0 );
+						const g1 = world.baseHeightAt( wx1, wz1 );
+						const lx0 = wx0 - cx, lz0 = wz0 - cz;
+						const lx1 = wx1 - cx, lz1 = wz1 - cz;
+						const y0b = g0 - 0.75, y1b = g1 - 0.75;
+						const y0t = g0 + h0, y1t = g1 + h1;
+
+						const u0 = perimU / 12.0;
+						const u1 = ( perimU + segLen ) / 12.0;
+						const v0t = h0 / 12.0;
+						const v1t = h1 / 12.0;
+
+						// Градиент копоти: темнее у земли и на обломанной кромке сверху
+						const botDark = 0.52;
+						const topDark = 0.74;
+						const br0 = wallR * botDark, bg0 = wallG * botDark, bb0 = wallB * botDark;
+						const tr0 = wallR * topDark, tg0 = wallG * topDark, tb0 = wallB * topDark;
+
+						pushWallTri(
+							lx0, y0b, lz0, u0, 0, br0, bg0, bb0,
+							lx1, y1b, lz1, u1, 0, br0, bg0, bb0,
+							lx1, y1t, lz1, u1, v1t, tr0, tg0, tb0,
+							nx, 0, nz,
+						);
+						pushWallTri(
+							lx0, y0b, lz0, u0, 0, br0, bg0, bb0,
+							lx1, y1t, lz1, u1, v1t, tr0, tg0, tb0,
+							lx0, y0t, lz0, u0, v0t, tr0, tg0, tb0,
+							nx, 0, nz,
+						);
+
+						perimU += segLen;
+
+					}
+
+				}
+
+			}
+
+			anchors.push( {
+				x: bx - cx,
+				z: bz - cz,
+				y: world.baseHeightAt( bx, bz ) + moundPeak * 0.7,
+				origH,
+				radius: bRadius,
+				dirX,
+				dirZ,
+				u,
+			} );
+
+		}
+
+		const meshes = [];
+		const tex = getRuinTextures();
+
+		if ( rubPos.length ) {
+
+			const rubGeo = new THREE.BufferGeometry();
+			rubGeo.setAttribute( 'position', new THREE.Float32BufferAttribute( rubPos, 3 ) );
+			rubGeo.setAttribute( 'normal', new THREE.Float32BufferAttribute( rubNorm, 3 ) );
+			rubGeo.setAttribute( 'uv', new THREE.Float32BufferAttribute( rubUv, 2 ) );
+			rubGeo.setAttribute( 'color', new THREE.Float32BufferAttribute( rubCol, 3 ) );
+			rubGeo.computeBoundingSphere();
+
+			const rubMat = new THREE.MeshLambertMaterial( {
+				map: tex.rubble,
+				color: 0xffffff,
+				vertexColors: true,
+			} );
+			geometries.push( rubGeo );
+			materials.push( rubMat );
+
+			const rubMesh = new THREE.Mesh( rubGeo, rubMat );
+			rubMesh.name = 'nuke-ruin-rubble';
+			meshes.push( rubMesh );
+
+		}
+
+		if ( wallPos.length ) {
+
+			const wallGeo = new THREE.BufferGeometry();
+			wallGeo.setAttribute( 'position', new THREE.Float32BufferAttribute( wallPos, 3 ) );
+			wallGeo.setAttribute( 'normal', new THREE.Float32BufferAttribute( wallNorm, 3 ) );
+			wallGeo.setAttribute( 'uv', new THREE.Float32BufferAttribute( wallUv, 2 ) );
+			wallGeo.setAttribute( 'color', new THREE.Float32BufferAttribute( wallCol, 3 ) );
+			wallGeo.computeBoundingSphere();
+
+			const wallMat = new THREE.MeshLambertMaterial( {
+				map: tex.wall,
+				color: 0xffffff,
+				vertexColors: true,
+				side: THREE.DoubleSide,
+			} );
+			geometries.push( wallGeo );
+			materials.push( wallMat );
+
+			const wallMesh = new THREE.Mesh( wallGeo, wallMat );
+			wallMesh.name = 'nuke-ruin-walls';
+			meshes.push( wallMesh );
+
+		}
+
+		return { meshes, anchors };
+
+	}
+
+	// Шаг 1 последствий: воронка, точный рельефный пепельный покров (без проплешин) и рельефный вал выброса
+	function createAshAftermath( world, cx, cz, craterR, blastR, ashR, craterMesh, craterAshMat, blanketMat, lipMat ) {
 
 		const geometries = [];
 		const materials = [];
@@ -890,108 +1816,190 @@ export function activate( api ) {
 
 		}
 
-		// 1. Вал выброса у края компактной воронки + гигантский пепельный покров поверх снесённых и соседних кварталов
-		const lipH = Math.min( 4.8, Math.max( 2.0, craterR * 0.032 ) );
-		const midBlast = THREE.MathUtils.lerp( craterR * 1.25, blastR, 0.5 );
-		const blanketRings = [
-			{ r: craterR * 0.96, a: 0.92, t: 0.00, dy: 0.16 },
-			{ r: craterR * 1.03, a: 0.98, t: 0.05, dy: lipH },
-			{ r: craterR * 1.14, a: 0.94, t: 0.11, dy: lipH * 0.45 },
-			{ r: craterR * 1.32, a: 0.88, t: 0.18, dy: 0.24 },
-			{ r: midBlast, a: 0.82, t: 0.38, dy: 0.22 },
-			{ r: blastR * 0.96, a: 0.72, t: 0.58, dy: 0.20 },
-			{ r: THREE.MathUtils.lerp( blastR, ashR, 0.45 ), a: 0.44, t: 0.78, dy: 0.18 },
-			{ r: ashR, a: 0.00, t: 1.00, dy: 0.16 },
+		// 1. Пепельный покров строго по сетке HeightField (0 проплешин, 100% перекрытие спутника внутри blastR)
+		syncCratersOnMaterial( blanketMat, world.raw?.collision?.ground?.craters );
+		const blanketGeo = buildTerrainAshSurface( world, cx, cz, craterR, ashR );
+		geometries.push( blanketGeo );
+		materials.push( blanketMat );
+		const blanketMesh = new THREE.Mesh( blanketGeo, blanketMat );
+		blanketMesh.name = 'nuke-ash-blanket';
+		blanketMesh.renderOrder = 5;
+		group.add( blanketMesh );
+
+		// 2. Плотный рельефный вал выброса прямо по кромке воронки (шаг колец 5–9 м — без проплешин)
+		const lipH = Math.min( 4.6, Math.max( 2.0, craterR * 0.032 ) );
+		const lipRings = [
+			{ r: craterR * 0.96, a: 1.00, t: 0.00, dy: 0.08, inner: true },
+			{ r: craterR * 0.995, a: 1.00, t: 0.14, dy: lipH * 0.64 },
+			{ r: craterR * 1.035, a: 1.00, t: 0.28, dy: lipH },
+			{ r: craterR * 1.08, a: 1.00, t: 0.44, dy: lipH * 0.72 },
+			{ r: craterR * 1.14, a: 0.96, t: 0.64, dy: lipH * 0.34 },
+			{ r: craterR * 1.21, a: 0.54, t: 0.84, dy: 0.24 },
+			{ r: craterR * 1.28, a: 0.00, t: 1.00, dy: 0.16 },
 		];
-		const blanketGeo = buildPolarSurface(
-			cx, cz, blanketRings, 64,
+		const lipGeo = buildPolarSurface(
+			cx, cz, lipRings, 72,
 			( wx, wz, ring, ang ) => {
 
-				const ridgeVar = ring.dy > 0.5 ? ( 0.72 + 0.28 * Math.sin( ang * 7 + 0.6 ) * Math.cos( ang * 3 ) ) : 1.0;
-				return world.heightAt( wx, wz ) + ring.dy * ridgeVar;
+				if ( ring.inner ) return world.heightAt( wx, wz ) + ring.dy;
+				const ridgeVar = ring.dy > 0.4 ? ( 0.74 + 0.26 * Math.sin( ang * 7 + 0.6 ) * Math.cos( ang * 3 ) ) : 1.0;
+				return world.baseHeightAt( wx, wz ) + ring.dy * ridgeVar;
 
 			},
 			false,
 		);
-		geometries.push( blanketGeo );
-		materials.push( blanketMat );
-		group.add( new THREE.Mesh( blanketGeo, blanketMat ) );
-
-		// 2. Разбросанные по всей зоне разрушений (blastR) обугленные руины, бетонные глыбы и шлак
-		const RUBBLE_COUNT = 160;
-		const rubbleGeo = new THREE.DodecahedronGeometry( 1.0, 0 );
-		const rubbleMat = new THREE.MeshLambertMaterial( { color: 0x3b3835, emissive: 0x261006, emissiveIntensity: 0.45 } );
-		geometries.push( rubbleGeo );
-		materials.push( rubbleMat );
-		const rubbleMesh = new THREE.InstancedMesh( rubbleGeo, rubbleMat, RUBBLE_COUNT );
-		instanced.push( rubbleMesh );
-
-		for ( let i = 0; i < RUBBLE_COUNT; i ++ ) {
-
-			const ang = ( i / RUBBLE_COUNT ) * Math.PI * 2 + ( Math.random() - 0.5 ) * 0.5;
-			const band = i % 4;
-			const rad = band === 0
-				? craterR * ( 0.15 + Math.random() * 0.80 )
-				: band === 1
-					? craterR * ( 0.95 + Math.random() * 0.35 )
-					: band === 2
-						? THREE.MathUtils.lerp( craterR * 1.25, blastR * 0.75, Math.random() )
-						: THREE.MathUtils.lerp( blastR * 0.65, blastR * 1.08, Math.random() );
-			const lx = Math.cos( ang ) * rad;
-			const lz = Math.sin( ang ) * rad;
-			const ly = world.heightAt( cx + lx, cz + lz );
-			const sx = 1.6 + Math.random() * 5.2;
-			const sy = 0.7 + Math.random() * 2.8;
-			const sz = 1.6 + Math.random() * 5.0;
-			_v2.set( lx, ly + sy * 0.28, lz );
-			_euler.set( Math.random() * 6.28, Math.random() * 6.28, Math.random() * 6.28 );
-			_q.setFromEuler( _euler );
-			_s.set( sx, sy, sz );
-			_m.compose( _v2, _q, _s );
-			rubbleMesh.setMatrixAt( i, _m );
-
-		}
-
-		rubbleMesh.instanceMatrix.needsUpdate = true;
-		group.add( rubbleMesh );
-
-		// 3. Тлеющие дымки, медленно поднимающиеся из пепелища и разрушенных кварталов
-		const smokeGeo = new THREE.IcosahedronGeometry( 1.0, 1 );
-		const smokeMat = new THREE.MeshLambertMaterial( {
-			color: 0x605d5a, transparent: true, opacity: 0.22, depthWrite: false,
-		} );
-		geometries.push( smokeGeo );
-		materials.push( smokeMat );
-		const smokePuffs = [];
-		for ( let i = 0; i < 18; i ++ ) {
-
-			const mesh = new THREE.Mesh( smokeGeo, smokeMat );
-			const ang = ( i / 18 ) * Math.PI * 2 + Math.random() * 0.4;
-			const rad = i < 6 ? Math.random() * craterR * 0.75 : THREE.MathUtils.lerp( craterR * 1.1, blastR * 0.85, Math.random() );
-			const sx = Math.cos( ang ) * rad;
-			const sz = Math.sin( ang ) * rad;
-			const gy = world.heightAt( cx + sx, cz + sz );
-			group.add( mesh );
-			smokePuffs.push( {
-				mesh,
-				x0: sx, y0: gy, z0: sz,
-				phase: i / 18,
-				maxH: 65 + Math.random() * 75,
-				rad0: 14 + Math.random() * 18,
-			} );
-
-		}
+		geometries.push( lipGeo );
+		materials.push( lipMat );
+		const lipMesh = new THREE.Mesh( lipGeo, lipMat );
+		lipMesh.name = 'nuke-crater-lip';
+		lipMesh.renderOrder = 6;
+		group.add( lipMesh );
 
 		world.group.add( group );
 
 		const entry = {
 			group, geometries, materials, instanced,
-			craterAshMat, blanketMat, rubbleMat,
-			smokePuffs,
+			craterAshMat, blanketMat, lipMat,
+			rubbleMat: null,
+			smokePuffs: [],
 		};
 		scorches.push( entry );
 		while ( scorches.length > MAX_SCORCHES ) disposeScorch( scorches.shift() );
 		return entry;
+
+	}
+
+	// Шаг 2 последствий (следующий кадр под вспышкой): 3D-руины по контурам домов, бетонные плиты/завалы и дымки из руин
+	function populateRuinsAndDebris( world, entry, specs, cx, cz, craterR, blastR ) {
+
+		if ( ! entry || ! entry.group.parent ) return;
+
+		const { group, geometries, materials, instanced } = entry;
+
+		// 1. 3D-руины по реальным фундаментам снесённых зданий
+		const ruins = buildRuinsFromSpecs( world, specs, cx, cz, craterR, blastR, geometries, materials );
+		for ( const m of ruins.meshes ) group.add( m );
+
+		// 2. Бетонные плиты и куски завалов, привязанные к разрушенным зданиям и валу воронки (вместо случайных чёрных точек)
+		const anchors = ruins.anchors;
+		const tex = getRuinTextures();
+		const slabGeo = new THREE.BoxGeometry( 1.0, 1.0, 1.0 );
+		const slabMat = new THREE.MeshLambertMaterial( {
+			map: tex.rubble,
+			color: 0xffffff,
+			emissive: 0x240d04,
+			emissiveIntensity: 0.35,
+		} );
+		geometries.push( slabGeo );
+		materials.push( slabMat );
+		entry.rubbleMat = slabMat;
+
+		const SLAB_COUNT = anchors.length ? Math.min( 260, Math.max( 110, anchors.length * 2 ) ) : 90;
+		const slabMesh = new THREE.InstancedMesh( slabGeo, slabMat, SLAB_COUNT );
+		slabMesh.name = 'nuke-rubble-slabs';
+		instanced.push( slabMesh );
+
+		const rimCount = Math.min( 44, Math.floor( SLAB_COUNT * 0.25 ) );
+		for ( let i = 0; i < SLAB_COUNT; i ++ ) {
+
+			let lx, lz, sx, sy, sz, shade;
+			if ( i < rimCount || ! anchors.length ) {
+
+				// Крупные обломки породы, вбитые в вал выброса по краю воронки
+				const ang = ( i / Math.max( 1, rimCount ) ) * Math.PI * 2 + ( Math.random() - 0.5 ) * 0.35;
+				const rad = craterR * ( 0.99 + Math.random() * 0.22 );
+				lx = Math.cos( ang ) * rad;
+				lz = Math.sin( ang ) * rad;
+				sx = 2.0 + Math.random() * 4.4;
+				sy = 0.65 + Math.random() * 1.6;
+				sz = 1.8 + Math.random() * 4.0;
+				shade = 0.36 + Math.random() * 0.20;
+
+			} else {
+
+				// Обломки бетонных плит поверх руин и с подветренной стороны (куда их снесла ударная волна)
+				const anc = anchors[ ( i - rimCount ) % anchors.length ];
+				const spread = anc.radius * ( 0.25 + Math.random() * 0.95 );
+				const ang = Math.random() * Math.PI * 2;
+				const push = ( 2 + Math.random() * ( 6 + anc.origH * 0.35 ) ) * ( 1.15 - anc.u * 0.5 );
+				lx = anc.x + Math.cos( ang ) * spread + anc.dirX * push;
+				lz = anc.z + Math.sin( ang ) * spread + anc.dirZ * push;
+				// Не даём плите улететь внутрь самой воронки
+				const d = Math.hypot( lx, lz );
+				if ( d < craterR * 1.02 ) {
+
+					const k = ( craterR * 1.04 ) / Math.max( 1, d );
+					lx *= k;
+					lz *= k;
+
+				}
+
+				const isSlab = Math.random() < 0.65;
+				sx = isSlab ? ( 1.8 + Math.random() * 4.6 ) : ( 1.1 + Math.random() * 2.5 );
+				sy = isSlab ? ( 0.32 + Math.random() * 0.72 ) : ( 0.8 + Math.random() * 1.9 );
+				sz = isSlab ? ( 1.6 + Math.random() * 4.2 ) : ( 1.1 + Math.random() * 2.5 );
+				shade = THREE.MathUtils.lerp( 0.44, 0.78, anc.u ) * ( 0.82 + Math.random() * 0.32 );
+
+			}
+
+			const ly = world.baseHeightAt( cx + lx, cz + lz );
+			_v2.set( lx, ly + sy * 0.35 + 0.15, lz );
+			_euler.set( ( Math.random() - 0.5 ) * 0.65, Math.random() * 6.28, ( Math.random() - 0.5 ) * 0.65 );
+			_q.setFromEuler( _euler );
+			_s.set( sx, sy, sz );
+			_m.compose( _v2, _q, _s );
+			slabMesh.setMatrixAt( i, _m );
+			_c.setRGB( shade, shade * 0.98, shade * 0.95 );
+			slabMesh.setColorAt( i, _c );
+
+		}
+
+		slabMesh.instanceMatrix.needsUpdate = true;
+		if ( slabMesh.instanceColor ) slabMesh.instanceColor.needsUpdate = true;
+		group.add( slabMesh );
+
+		// 3. Тлеющие дымки, поднимающиеся из крупнейших разрушенных зданий и края воронки
+		const smokeGeo = new THREE.IcosahedronGeometry( 1.0, 1 );
+		const smokeMat = new THREE.MeshLambertMaterial( {
+			color: 0x565350, transparent: true, opacity: 0.22, depthWrite: false,
+		} );
+		geometries.push( smokeGeo );
+		materials.push( smokeMat );
+
+		const sortedAnchors = anchors.slice().sort( ( a, b ) => ( b.origH * b.radius ) - ( a.origH * a.radius ) );
+		const PUFF_COUNT = 18;
+		for ( let i = 0; i < PUFF_COUNT; i ++ ) {
+
+			const mesh = new THREE.Mesh( smokeGeo, smokeMat );
+			mesh.renderOrder = 7;
+			let sx, sz, gy;
+			if ( i >= 4 && sortedAnchors.length ) {
+
+				const anc = sortedAnchors[ ( i - 4 ) % sortedAnchors.length ];
+				sx = anc.x + ( Math.random() - 0.5 ) * Math.min( 12, anc.radius * 0.5 );
+				sz = anc.z + ( Math.random() - 0.5 ) * Math.min( 12, anc.radius * 0.5 );
+				gy = anc.y;
+
+			} else {
+
+				const ang = ( i / 4 ) * Math.PI * 2 + Math.random() * 0.6;
+				const rad = craterR * ( 0.25 + Math.random() * 0.65 );
+				sx = Math.cos( ang ) * rad;
+				sz = Math.sin( ang ) * rad;
+				gy = world.heightAt( cx + sx, cz + sz );
+
+			}
+
+			group.add( mesh );
+			entry.smokePuffs.push( {
+				mesh,
+				x0: sx, y0: gy, z0: sz,
+				phase: i / PUFF_COUNT,
+				maxH: 60 + Math.random() * 75,
+				rad0: 12 + Math.random() * 16,
+			} );
+
+		}
 
 	}
 
@@ -1529,7 +2537,10 @@ export function activate( api ) {
 		root.add( exp.group );
 
 		const craterAshMat = createAshCraterMaterial( cx, cz, craterR );
-		const blanketMat = createAshBlanketMaterial();
+		const blanketMat = createAshBlanketMaterial( cx, cz, craterR, blastR, ashR );
+		const lipMat = createCraterLipMaterial( cx, cz, craterR );
+		// Прогреваем процедурные текстуры руин во время подлёта, чтобы не было рывка при взрыве
+		getRuinTextures();
 
 		// Асинхронный прогрев шейдеров взрыва на GPU, пока самолёт ещё летит (без блокировки кадров!)
 		const renderer = api.raw?.renderer;
@@ -1578,8 +2589,9 @@ export function activate( api ) {
 			released: false,
 			detonated: false,
 			craterDone: false,
-			aftermathDone: false,
 			buildingsDone: false,
+			aftermathDone: false,
+			ruinsDone: false,
 			bannerDone: false,
 			playerHit: false,
 			pushedVehicles: new Set(),
@@ -1591,7 +2603,9 @@ export function activate( api ) {
 			craterMesh: null,
 			craterAshMat,
 			blanketMat,
+			lipMat,
 			scorch: null,
+			removedSpecs: null,
 			flashMesh, flashMat,
 			removedBuildings: 0,
 			removedTrees: 0,
@@ -1619,7 +2633,8 @@ export function activate( api ) {
 
 				sc.craterAshMat.uniforms.uHeat.value = Math.max( 0.08, sc.craterAshMat.uniforms.uHeat.value - dt * 0.032 );
 				sc.blanketMat.uniforms.uHeat.value = Math.max( 0.0, sc.blanketMat.uniforms.uHeat.value - dt * 0.055 );
-				sc.rubbleMat.emissiveIntensity = Math.max( 0.04, sc.rubbleMat.emissiveIntensity - dt * 0.025 );
+				if ( sc.lipMat ) sc.lipMat.uniforms.uHeat.value = Math.max( 0.0, sc.lipMat.uniforms.uHeat.value - dt * 0.055 );
+				if ( sc.rubbleMat ) sc.rubbleMat.emissiveIntensity = Math.max( 0.03, sc.rubbleMat.emissiveIntensity - dt * 0.025 );
 
 			}
 
@@ -1631,12 +2646,12 @@ export function activate( api ) {
 				const u = ( st * 0.075 + p.phase ) % 1;
 				p.mesh.position.set(
 					p.x0 + u * 28 + Math.sin( st * 0.6 + p.phase * 6.28 ) * 6,
-					p.y0 + 4 + u * p.maxH,
+					p.y0 + 3 + u * p.maxH,
 					p.z0 + u * 12,
 				);
-				const grow = 0.55 + u * 2.0;
 				const env = Math.sin( u * Math.PI );
-				p.mesh.scale.set( p.rad0 * grow, p.rad0 * grow * ( 0.7 + env * 0.5 ), p.rad0 * grow );
+				const grow = ( 0.45 + u * 1.85 ) * Math.pow( Math.max( 0.001, env ), 0.35 );
+				p.mesh.scale.set( p.rad0 * grow, p.rad0 * grow * ( 0.72 + env * 0.45 ), p.rad0 * grow );
 				p.mesh.rotation.y = st * 0.14 + p.phase * 6.28;
 
 			}
@@ -1797,7 +2812,7 @@ export function activate( api ) {
 		const e = s.exp;
 		const R = s.epicenterR;
 
-		// Разносим тяжёлые правки мира на 4 кадра под прикрытием ослепительной белой вспышки — без фриза!
+		// Разносим тяжёлые правки мира на 5 кадров под прикрытием ослепительной белой вспышки — без фриза!
 		if ( ! s.detonated ) {
 
 			s.detonated = true;
@@ -1812,19 +2827,14 @@ export function activate( api ) {
 			s.craterDone = true;
 			const crater = world.carveCrater( { x: s.cx, z: s.cz, radius: s.craterR, depth: s.depth, wallPower: 2.2 } );
 			s.craterMesh = crater?.mesh || null;
-
-		} else if ( ! s.aftermathDone ) {
-
-			s.aftermathDone = true;
-			const removedT = world.removeTreesInRadius( s.cx, s.cz, s.treeR );
-			s.removedTrees = removedT.count;
-			world.raw?.grass?.excludeCircle?.( s.cx, s.cz, s.blastR );
-			s.scorch = createAshAftermath( world, s.cx, s.cz, s.craterR, s.blastR, s.ashR, s.craterMesh, s.craterAshMat, s.blanketMat );
+			syncAllScorchCraters( world, s.blanketMat );
 
 		} else if ( ! s.buildingsDone ) {
 
 			s.buildingsDone = true;
-			// Передаём { buildMesh: false } — не тратим CPU на сборку меша снесённых домов, который всё равно не нужен
+			const removedT = world.removeTreesInRadius( s.cx, s.cz, s.treeR );
+			s.removedTrees = removedT.count;
+			world.raw?.grass?.excludeCircle?.( s.cx, s.cz, s.blastR );
 			const removedB = world.removeBuildingsInRadius( s.cx, s.cz, s.blastR, { buildMesh: false } );
 			if ( removedB.mesh ) {
 
@@ -1837,6 +2847,21 @@ export function activate( api ) {
 			}
 
 			s.removedBuildings = removedB.count;
+			s.removedSpecs = removedB.specs || [];
+
+		} else if ( ! s.aftermathDone ) {
+
+			s.aftermathDone = true;
+			s.scorch = createAshAftermath(
+				world, s.cx, s.cz, s.craterR, s.blastR, s.ashR,
+				s.craterMesh, s.craterAshMat, s.blanketMat, s.lipMat,
+			);
+
+		} else if ( ! s.ruinsDone ) {
+
+			s.ruinsDone = true;
+			populateRuinsAndDebris( world, s.scorch, s.removedSpecs, s.cx, s.cz, s.craterR, s.blastR );
+			s.removedSpecs = null;
 
 		}
 
@@ -2111,6 +3136,7 @@ export function activate( api ) {
 		disposeState();
 		clearScorches();
 		clearFallout();
+		disposeRuinTextures();
 
 	} );
 
