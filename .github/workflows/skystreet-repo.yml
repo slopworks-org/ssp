@@ -2,11 +2,11 @@ name: Skystreet Repo
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
     paths:
-      - 'maps/**'
-      - 'mods/**'
-      - 'repo.config.json'
+      - "maps/**"
+      - "mods/**"
+      - "repo.config.json"
   workflow_dispatch:
 
 permissions:
@@ -14,4 +14,4 @@ permissions:
 
 jobs:
   publish:
-    uses: Webring/skystreet/.github/workflows/publish-repo.yml@main
+    uses: Webring/skystreet/.github/workflows/publish-repo.yml@71b10074ad6d83994bc5ab48e171ebfc5831c2b9 # main
