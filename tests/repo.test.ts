@@ -6,6 +6,22 @@ import zlib from "node:zlib";
 const ROOT = path.resolve(import.meta.dir, "..");
 const MAX_GITHUB_FILE_BYTES = 100 * 1024 * 1024;
 
+const IGNORED_DIRS = new Set([".git", "node_modules", "dist-repo"]);
+
+function walkFiles(dir: string): string[] {
+  const files: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (IGNORED_DIRS.has(entry.name)) continue;
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...walkFiles(fullPath));
+    } else if (entry.isFile()) {
+      files.push(fullPath);
+    }
+  }
+  return files;
+}
+
 function readZipEntry(zipPath: string, entryName: string): Buffer {
   const buf = fs.readFileSync(zipPath);
   let eocd = -1;
@@ -44,17 +60,31 @@ function readZipEntry(zipPath: string, entryName: string): Buffer {
 }
 
 describe("repository compliance", () => {
-  test("AGENTS.md symlinks to CLAUDE.md", () => {
+  test("AGENTS.md is a regular file and CLAUDE.md does not exist", () => {
     const agentsPath = path.join(ROOT, "AGENTS.md");
-    expect(fs.lstatSync(agentsPath).isSymbolicLink()).toBe(true);
-    expect(fs.readlinkSync(agentsPath)).toBe("CLAUDE.md");
-    expect(fs.existsSync(path.join(ROOT, "CLAUDE.md"))).toBe(true);
+    const stat = fs.lstatSync(agentsPath);
+    expect(stat.isSymbolicLink()).toBe(false);
+    expect(stat.isFile()).toBe(true);
+    expect(fs.existsSync(path.join(ROOT, "CLAUDE.md"))).toBe(false);
   });
 
-  test("LICENSE is AGPLv3", () => {
+  test("LICENSE is AGPLv3 and package.json declares AGPL-3.0-or-later", () => {
     const license = fs.readFileSync(path.join(ROOT, "LICENSE"), "utf8");
     expect(license).toContain("GNU AFFERO GENERAL PUBLIC LICENSE");
     expect(license).toContain("Version 3, 19 November 2007");
+
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(ROOT, "package.json"), "utf8"),
+    ) as Record<string, unknown>;
+    expect(pkg.license).toBe("AGPL-3.0-or-later");
+  });
+
+  test("every repository file is under GitHub's 100 MB limit", () => {
+    const files = walkFiles(ROOT);
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      expect(fs.statSync(file).size).toBeLessThan(MAX_GITHUB_FILE_BYTES);
+    }
   });
 
   test("repo.config.json has valid catalog metadata", () => {
@@ -85,14 +115,22 @@ describe("mods and maps", () => {
       expect(manifest.format).toBe("flymod");
       expect(manifest.version).toBe(1);
       expect(manifest.id).toBe(dir.name);
-      expect(typeof manifest.title).toBe("string");
-      expect(typeof manifest.description).toBe("string");
-      expect(typeof manifest.author).toBe("string");
-      expect(typeof manifest.modVersion).toBe("string");
-      expect(typeof manifest.entry).toBe("string");
+      for (const field of [
+        "title",
+        "description",
+        "author",
+        "modVersion",
+        "entry",
+      ] as const) {
+        expect(typeof manifest[field]).toBe("string");
+        expect((manifest[field] as string).length).toBeGreaterThan(0);
+      }
 
       const entryPath = path.join(modDir, manifest.entry as string);
       expect(fs.existsSync(entryPath)).toBe(true);
+      const entrySource = fs.readFileSync(entryPath, "utf8");
+      expect(entrySource).not.toMatch(/\bfrom\s+["'](?:node:|bun\b)/);
+      expect(entrySource).not.toMatch(/\bimport\s*\(\s*["'](?:node:|bun\b)/);
       const modModule = (await import(entryPath)) as Record<string, unknown>;
       expect(typeof modModule.activate).toBe("function");
     }
