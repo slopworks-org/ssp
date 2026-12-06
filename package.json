@@ -1,0 +1,27 @@
+{
+  "name": "ssp",
+  "version": "0.1.0",
+  "description": "Skystreet mods and maps by Slopworks",
+  "license": "AGPL-3.0-or-later",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.4.5",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint",
+    "format": "prettier --write \"**/*.{ts,js,json}\"",
+    "format:check": "prettier --check \"**/*.{ts,js,json}\"",
+    "knip": "knip",
+    "test": "bun test",
+    "check": "bun run typecheck && bun run lint && bun run format:check && bun run knip && bun run test",
+    "prepare": "lefthook install"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "knip": "^6.53.0",
+    "lefthook": "^2.3.1",
+    "oxlint": "^1.96.0",
+    "prettier": "^3.10.2",
+    "typescript": "^7.0.2"
+  }
+}

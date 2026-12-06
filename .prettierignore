@@ -1,0 +1,5 @@
+dist-repo/
+node_modules/
+*.flymap
+*.flymod
+bun.lock

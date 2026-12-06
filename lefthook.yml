@@ -1,0 +1,12 @@
+# Runs fast lint and format checks before every commit without modifying files.
+# Run `bun run check` for the full gate; `LEFTHOOK=0 git commit` skips it once.
+pre-commit:
+  parallel: true
+  jobs:
+    - name: lint
+      glob: "*.{ts,js}"
+      run: bunx oxlint {staged_files}
+
+    - name: format
+      glob: "*.{ts,js,json}"
+      run: bunx prettier --check {staged_files}

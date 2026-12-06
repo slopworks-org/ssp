@@ -1,36 +1,36 @@
 # Slopworks Skystreet Packs
 
-Каталог модов и карт для [Skystreet](https://github.com/Webring/skystreet).
+Catalog of mods and maps for [Skystreet](https://github.com/Webring/skystreet).
 
-## Как подключить в игре
+## Connecting in the game
 
-1. Открой стартовую страницу Skystreet, раздел **Репозитории**.
-2. Введи `slopworks-org/ssp` и нажми **Добавить**.
+1. Open the Skystreet start page and scroll to **Репозитории** (Repositories).
+2. Enter `slopworks-org/ssp` and click **Добавить** (Add).
 
-Или открой по прямой ссылке:
+Or open directly:
 `https://webring.github.io/skystreet/?repo=slopworks-org/ssp`
 
-## Состав
+## Contents
 
-### Карты (`maps/`)
+### Maps (`maps/`)
 
-- **Екатеринбург** (`ekb`) — полный город 21.4 × 21.4 км (OpenStreetMap + рельеф `1025×1025`, старт у Высоцкого, спутниковая подложка по ссылке).
+- **Yekaterinburg** (`ekb`) — full 21.4 × 21.4 km city (OpenStreetMap + `1025×1025` terrain, spawn near Vysotsky, remote satellite imagery).
 
-## Обновление карты Екатеринбурга
+### Mods (`mods/`)
 
-Если в OpenStreetMap появились новые правки (например, добавлена этажность зданий), карту можно быстро пересобрать локально без полной перекачки города (нужен соседний репозиторий `../skystreet` с кэшем в `data/raw/`):
+- **Nuclear Strike** (`nuke`) — press `N` (or trigger from the `Y` action wheel / VR mods menu) to call a strategic bomber that drops a whistling nuclear bomb: double flash, shockwave, giant mushroom cloud, widespread block demolition, scorched ash crater, lingering haze, and falling ash.
+
+## Updating the Yekaterinburg map
+
+When new edits appear in OpenStreetMap (such as building floor counts), the map can be rebuilt incrementally without re-downloading the entire city (requires a sibling `../skystreet` checkout with cached data in `data/raw/`):
 
 ```bash
-bun scripts/update-ekb.ts                        # подтянуть все свежие правки в Екб через OSM API 0.6
-bun scripts/update-ekb.ts --dry-run              # посмотреть ченджсеты и задетые квадраты без изменений
-bun scripts/update-ekb.ts --user "Eugene Fisher" # подтянуть правки только одного автора
-bun scripts/update-ekb.ts --since 24h            # правки за указанный период (24h, 7d или ISO-дата)
-bun scripts/update-ekb.ts --via-overpass         # перекачать задетые квадраты через Overpass вместо патча
-bun scripts/update-ekb.ts --full                 # полная перекачка всего города (--refresh)
+bun scripts/update-ekb.ts                        # fetch recent edits in Yekaterinburg via OSM API 0.6
+bun scripts/update-ekb.ts --dry-run              # preview matching changesets and cache chunks without modifying files
+bun scripts/update-ekb.ts --user "Eugene Fisher" # apply edits from a specific OSM user only
+bun scripts/update-ekb.ts --since 24h            # look back over a given period (24h, 7d, or ISO timestamp)
+bun scripts/update-ekb.ts --via-overpass         # re-fetch affected chunks via Overpass instead of patching
+bun scripts/update-ekb.ts --full                 # re-download the entire city (--refresh)
 ```
 
-Скрипт пропатчит локальный кэш `../skystreet/data/raw/`, пересоберёт `ekb.flymap`, покажет список изменившихся зданий и обновит `maps/ekb.flymap`. После пуша в `main` GitHub Actions сам пересоберёт каталог.
-
-### Моды (`mods/`)
-
-- **Ядерный удар** (`nuke`) — по клавише `N` (или из колеса действий `Y` / меню модов в VR) прилетает стратегический бомбардировщик и сбрасывает ядерную бомбу со свистом: двойная вспышка, ударная волна, гигантский гриб, масштабный снос кварталов, выжженная пепельная воронка, серая дымка и падающий пепел.
+The script patches the local cache in `../skystreet/data/raw/`, rebuilds `ekb.flymap`, prints a building diff, and copies the updated archive to `maps/ekb.flymap`. Pushing to `main` triggers GitHub Actions to republish the catalog.
