@@ -8,5 +8,4 @@ pre-commit:
       run: bunx oxlint {staged_files}
 
     - name: format
-      glob: "*.{ts,js,json}"
-      run: bunx prettier --check {staged_files}
+      run: bun fmt --check --ignore-unknown {staged_files}

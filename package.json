@@ -7,10 +7,10 @@
   "type": "module",
   "packageManager": "bun@1.4.5",
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "bun check --no-script",
     "lint": "oxlint",
-    "format": "prettier --write \"**/*.{ts,js,json}\"",
-    "format:check": "prettier --check \"**/*.{ts,js,json}\"",
+    "format": "bun fmt",
+    "format:check": "bun fmt --check",
     "knip": "knip",
     "test": "bun test",
     "check": "bun run typecheck && bun run lint && bun run format:check && bun run knip && bun run test",
@@ -20,8 +20,6 @@
     "@types/bun": "^1.4.5",
     "knip": "^6.53.0",
     "lefthook": "^2.3.1",
-    "oxlint": "^1.96.0",
-    "prettier": "^3.10.2",
-    "typescript": "^7.0.2"
+    "oxlint": "^1.96.0"
   }
 }
