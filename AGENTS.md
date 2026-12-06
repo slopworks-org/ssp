@@ -4,7 +4,7 @@ Gate: `bun run check`
 
 ### Invariants
 
-- **Player-facing strings stay Russian:** Skystreet's in-game UI is Russian, so keep titles, descriptions, and in-game banners (`repo.config.json`, `mods/*/manifest.json`, UI strings in `mods/*/mod.js`, and `MAP_CONFIG` in `scripts/update-ekb.ts`) in Russian. Do not translate them to English.
+- **Player-facing text stays Russian:** this repo targets a Russian-speaking Skystreet audience, so keep `README.md` and in-game titles, descriptions, and banners (`repo.config.json`, `mods/*/manifest.json`, UI strings in `mods/*/mod.js`, and `MAP_CONFIG` in `scripts/update-ekb.ts`) in Russian. Do not translate them to English.
 - **Browser mod runtime:** `mods/*/mod.js` runs directly inside Skystreet's browser runtime via `activate(api)` with no Node/Bun APIs or external package imports.
 
 ### Definition of done
